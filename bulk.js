@@ -4,6 +4,7 @@
 //   node bulk.js --count 5 --concurrency 2
 //   node bulk.js --count 3 --connect http://localhost:20128
 //   node bulk.js --count 3 --inbox omm --omm-base-url https://mail.example.com --omm-token TOKEN
+//   blacklist.txt in the working directory: one OMM email address per line
 //
 // Each run appends, so the pool can be grown over multiple runs.
 
@@ -24,6 +25,14 @@ function loadProxies(file) {
   } catch {
     return [];
   }
+}
+
+function loadBlacklist(file = "blacklist.txt") {
+  if (!existsSync(file)) return [];
+  return readFileSync(file, "utf8")
+    .split(/\r?\n/)
+    .map((email) => email.trim())
+    .filter(Boolean);
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -104,11 +113,18 @@ async function run() {
   console.log(`Creating ${count} Hark account(s), concurrency=${concurrency} -> ${outFile}`);
   const accounts = await loadAccounts(outFile);
   const startLen = accounts.length;
+  const blacklist = inboxMode === "omm" ? loadBlacklist() : [];
+  if (blacklist.length) console.log(`Loaded ${blacklist.length} blacklisted mailbox(es)`);
   const mailboxProvider =
     inboxMode === "omm"
       ? createOmmMailboxProvider(
           new OutlookMailManagerClient({ baseUrl: ommBaseUrl, apiToken: ommToken }),
-          { excludedAccounts: accounts.map((account) => account.email).filter(Boolean) }
+          {
+            excludedAccounts: [
+              ...accounts.map((account) => account.email).filter(Boolean),
+              ...blacklist,
+            ],
+          }
         )
       : undefined;
   if (mailboxProvider) console.log("Using outlook-mail-manager inbox");
