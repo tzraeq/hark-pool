@@ -4,6 +4,7 @@
 //   node bulk.js --count 5 --concurrency 2
 //   node bulk.js --count 3 --connect http://localhost:20128
 //   node bulk.js --count 3 --inbox omm --omm-base-url https://mail.example.com --omm-token TOKEN
+//   node bulk.js --start-mail user@outlook.com --count 0 --inbox omm --omm-base-url URL --omm-token TOKEN
 //   blacklist.txt in the working directory: one OMM email address per line
 //
 // Each run appends, so the pool can be grown over multiple runs.
@@ -84,7 +85,7 @@ async function withRetries(fn, { attempts = 3, baseDelay = 5000, label = "" } = 
 
 async function run() {
   const args = parseArgs(process.argv.slice(2));
-  const count = parseInt(args.count || "1", 10);
+  let count = parseInt(args.count || "1", 10);
   const concurrency = Math.max(1, parseInt(args.concurrency || "2", 10));
   const outFile = args.out || "accounts.json";
   const domain = args.domain;
@@ -93,6 +94,13 @@ async function run() {
   const connectUrl = args.connect;
   const ommBaseUrl = args["omm-base-url"] || args["base-url"] || process.env.OMM_BASE_URL;
   const ommToken = args["omm-token"] || args.token || process.env.OMM_API_TOKEN;
+  if (!Number.isInteger(count) || count < 0) {
+    throw new Error("--count must be a non-negative integer");
+  }
+  if (args["start-mail"] !== undefined && typeof args["start-mail"] !== "string") {
+    throw new Error("--start-mail requires an email address");
+  }
+  const startMail = args["start-mail"]?.trim() || "";
   const inboxMode = String(
     args.inbox || (ommBaseUrl || ommToken ? "omm" : "mail.tm")
   ).toLowerCase();
@@ -105,12 +113,14 @@ async function run() {
   if (inboxMode !== "omm" && (ommBaseUrl || ommToken)) {
     throw new Error("OMM URL/token options require --inbox omm");
   }
+  if (inboxMode !== "omm" && (startMail || count === 0)) {
+    throw new Error("--start-mail and --count 0 require --inbox omm");
+  }
   const proxies = loadProxies(args.proxies || args["proxy-file"]);
   if (proxies.length) {
     console.log(`Loaded ${proxies.length} proxies (round-robin per account)`);
   }
 
-  console.log(`Creating ${count} Hark account(s), concurrency=${concurrency} -> ${outFile}`);
   const accounts = await loadAccounts(outFile);
   const startLen = accounts.length;
   const blacklist = inboxMode === "omm" ? loadBlacklist() : [];
@@ -120,6 +130,7 @@ async function run() {
       ? createOmmMailboxProvider(
           new OutlookMailManagerClient({ baseUrl: ommBaseUrl, apiToken: ommToken }),
           {
+            startMail,
             excludedAccounts: [
               ...accounts.map((account) => account.email).filter(Boolean),
               ...blacklist,
@@ -127,7 +138,16 @@ async function run() {
           }
         )
       : undefined;
-  if (mailboxProvider) console.log("Using outlook-mail-manager inbox");
+  if (mailboxProvider) {
+    const availableCount = await mailboxProvider.availableCount();
+    if (count === 0) {
+      count = availableCount;
+    } else if (count > availableCount) {
+      throw new Error(`requested ${count} accounts, but only ${availableCount} are available`);
+    }
+    console.log("Using outlook-mail-manager inbox");
+  }
+  console.log(`Creating ${count} Hark account(s), concurrency=${concurrency} -> ${outFile}`);
 
   let next = 0;
   let ok = 0;

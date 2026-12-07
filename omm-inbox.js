@@ -45,10 +45,17 @@ function magicLink(message) {
 
 export function createOmmMailboxProvider(
   client,
-  { excludedAccounts = [], timeoutMs = 180000, intervalMs = 10000, limit = 20 } = {}
+  {
+    excludedAccounts = [],
+    startMail = "",
+    timeoutMs = 180000,
+    intervalMs = 10000,
+    limit = 20,
+  } = {}
 ) {
   let accountsPromise;
   let nextAccount = 0;
+  const normalizedStartMail = startMail.trim().toLowerCase();
   const excluded = new Set(excludedAccounts.map((email) => email.toLowerCase()));
   const knownMessages = new Map();
 
@@ -71,10 +78,26 @@ export function createOmmMailboxProvider(
       });
   }
 
+  async function availableAccounts() {
+    accountsPromise ||= loadAccounts();
+    const accounts = await accountsPromise;
+    if (!normalizedStartMail) return accounts;
+    const startIndex = accounts.findIndex(
+      ({ address }) => address.toLowerCase() === normalizedStartMail
+    );
+    if (startIndex < 0) {
+      throw new Error(`start-mail is not an active, unused OMM account: ${startMail}`);
+    }
+    return accounts.slice(startIndex);
+  }
+
   return {
+    async availableCount() {
+      return (await availableAccounts()).length;
+    },
+
     async createMailbox() {
-      accountsPromise ||= loadAccounts();
-      const accounts = await accountsPromise;
+      const accounts = await availableAccounts();
       const selected = accounts[nextAccount++];
       if (!selected) throw new Error("OMM has no unused Outlook accounts available");
 

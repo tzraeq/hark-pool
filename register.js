@@ -394,13 +394,23 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const onStep = (s) => console.error(`[step] ${s}`);
   const ommBaseUrl = args["omm-base-url"] || args["base-url"] || process.env.OMM_BASE_URL;
   const ommToken = args["omm-token"] || args.token || process.env.OMM_API_TOKEN;
+  if (args["start-mail"] !== undefined && typeof args["start-mail"] !== "string") {
+    console.error("FAILED: --start-mail requires an email address");
+    process.exit(1);
+  }
+  const startMail = typeof args["start-mail"] === "string" ? args["start-mail"].trim() : "";
   if ((ommBaseUrl && !ommToken) || (!ommBaseUrl && ommToken)) {
     console.error("FAILED: OMM requires both a service URL and API token");
     process.exit(1);
   }
+  if (startMail && !ommBaseUrl) {
+    console.error("FAILED: --start-mail requires OMM");
+    process.exit(1);
+  }
   const mailboxProvider = ommBaseUrl
     ? createOmmMailboxProvider(
-        new OutlookMailManagerClient({ baseUrl: ommBaseUrl, apiToken: ommToken })
+        new OutlookMailManagerClient({ baseUrl: ommBaseUrl, apiToken: ommToken }),
+        { startMail }
       )
     : undefined;
   createAccount({

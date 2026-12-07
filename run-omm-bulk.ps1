@@ -16,9 +16,10 @@ if ([string]::IsNullOrWhiteSpace($baseUrl)) {
 
 $countText = Read-Host "本次创建数量"
 $count = 0
-if (-not [int]::TryParse($countText, [ref]$count) -or $count -lt 1) {
-  throw "请输入大于 0 的整数"
+if (-not [int]::TryParse($countText, [ref]$count) -or $count -lt 0) {
+  throw "请输入大于等于 0 的整数，0 表示处理全部剩余邮箱"
 }
+$startMail = (Read-Host "起始邮箱（留空从第一个可用邮箱开始）").Trim()
 
 $securePassword = Read-Host "Hark 注册密码" -AsSecureString
 if ($securePassword.Length -eq 0) {
@@ -64,7 +65,11 @@ try {
   $env:OMM_API_TOKEN = $tokenText
   Push-Location -LiteralPath $scriptDir
   $locationPushed = $true
-  & node $bulkScriptPath --count $count --inbox omm
+  $nodeArgs = @("--count", $count, "--inbox", "omm")
+  if ($startMail) {
+    $nodeArgs += @("--start-mail", $startMail)
+  }
+  & node $bulkScriptPath @nodeArgs
   $nodeExitCode = $LASTEXITCODE
 } finally {
   if ($locationPushed) {
