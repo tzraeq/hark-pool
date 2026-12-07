@@ -20,22 +20,46 @@ if (-not [int]::TryParse($countText, [ref]$count) -or $count -lt 1) {
   throw "请输入大于 0 的整数"
 }
 
-$secureToken = Read-Host "OMM API Token" -AsSecureString
-if ($secureToken.Length -eq 0) {
-  throw "API Token 不能为空"
-}
-$tokenPointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secureToken)
-try {
-  $tokenText = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($tokenPointer)
-} finally {
-  [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($tokenPointer)
+$securePassword = Read-Host "Hark 注册密码" -AsSecureString
+if ($securePassword.Length -eq 0) {
+  $securePassword.Dispose()
+  throw "注册密码不能为空"
 }
 
+$secureToken = Read-Host "OMM API Token" -AsSecureString
+if ($secureToken.Length -eq 0) {
+  $securePassword.Dispose()
+  $secureToken.Dispose()
+  throw "API Token 不能为空"
+}
+
+function Convert-SecureValueToPlainText {
+  param([System.Security.SecureString]$Value)
+  $valuePointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Value)
+  try {
+    return [Runtime.InteropServices.Marshal]::PtrToStringBSTR($valuePointer)
+  } finally {
+    [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($valuePointer)
+  }
+}
+
+$passwordText = Convert-SecureValueToPlainText $securePassword
+$tokenText = Convert-SecureValueToPlainText $secureToken
+if ([string]::IsNullOrEmpty($passwordText) -or [string]::IsNullOrEmpty($tokenText)) {
+  $passwordText = $null
+  $tokenText = $null
+  $securePassword.Dispose()
+  $secureToken.Dispose()
+  throw "注册密码和 API Token 不能为空"
+}
+
+$savedHarkPassword = $env:HARK_PASSWORD
 $savedOmmBaseUrl = $env:OMM_BASE_URL
 $savedOmmApiToken = $env:OMM_API_TOKEN
 $locationPushed = $false
 $nodeExitCode = 1
 try {
+  $env:HARK_PASSWORD = $passwordText
   $env:OMM_BASE_URL = $baseUrl
   $env:OMM_API_TOKEN = $tokenText
   Push-Location -LiteralPath $scriptDir
@@ -45,6 +69,11 @@ try {
 } finally {
   if ($locationPushed) {
     Pop-Location
+  }
+  if ($null -eq $savedHarkPassword) {
+    Remove-Item Env:HARK_PASSWORD -ErrorAction SilentlyContinue
+  } else {
+    $env:HARK_PASSWORD = $savedHarkPassword
   }
   if ($null -eq $savedOmmBaseUrl) {
     Remove-Item Env:OMM_BASE_URL -ErrorAction SilentlyContinue
@@ -56,7 +85,9 @@ try {
   } else {
     $env:OMM_API_TOKEN = $savedOmmApiToken
   }
+  $passwordText = $null
   $tokenText = $null
+  $securePassword.Dispose()
   $secureToken.Dispose()
 }
 

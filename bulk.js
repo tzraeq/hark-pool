@@ -89,7 +89,7 @@ async function run() {
   const outFile = args.out || "accounts.json";
   const domain = args.domain;
   const birthday = args.birthday || "1995-06-15";
-  const fixedPassword = args.password;
+  const fixedPassword = args.password || process.env.HARK_PASSWORD;
   const connectUrl = args.connect;
   const ommBaseUrl = args["omm-base-url"] || args["base-url"] || process.env.OMM_BASE_URL;
   const ommToken = args["omm-token"] || args.token || process.env.OMM_API_TOKEN;
