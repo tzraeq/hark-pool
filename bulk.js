@@ -3,6 +3,7 @@
 //
 //   node bulk.js --count 5 --concurrency 2
 //   node bulk.js --count 3 --connect http://localhost:20128
+//   node bulk.js --count 3 --inbox omm --omm-base-url https://mail.example.com --omm-token TOKEN
 //
 // Each run appends, so the pool can be grown over multiple runs.
 
@@ -10,6 +11,8 @@ import { readFile, writeFile, appendFile } from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import { createAccount } from "./register.js";
 import { runWithProxy, maskProxy } from "./proxyfetch.js";
+import { OutlookMailManagerClient } from "./outlook-mail-manager.js";
+import { createOmmMailboxProvider } from "./omm-inbox.js";
 
 function loadProxies(file) {
   if (!file || !existsSync(file)) return [];
@@ -79,6 +82,20 @@ async function run() {
   const birthday = args.birthday || "1995-06-15";
   const fixedPassword = args.password;
   const connectUrl = args.connect;
+  const ommBaseUrl = args["omm-base-url"] || args["base-url"];
+  const ommToken = args["omm-token"] || args.token;
+  const inboxMode = String(
+    args.inbox || (ommBaseUrl || ommToken ? "omm" : "mail.tm")
+  ).toLowerCase();
+  if (!new Set(["omm", "mail.tm"]).has(inboxMode)) {
+    throw new Error("--inbox must be 'omm' or 'mail.tm'");
+  }
+  if (inboxMode === "omm" && (!ommBaseUrl || !ommToken)) {
+    throw new Error("OMM requires --omm-base-url and --omm-token (or --base-url and --token)");
+  }
+  if (inboxMode !== "omm" && (ommBaseUrl || ommToken)) {
+    throw new Error("OMM URL/token options require --inbox omm");
+  }
   const proxies = loadProxies(args.proxies || args["proxy-file"]);
   if (proxies.length) {
     console.log(`Loaded ${proxies.length} proxies (round-robin per account)`);
@@ -87,6 +104,14 @@ async function run() {
   console.log(`Creating ${count} Hark account(s), concurrency=${concurrency} -> ${outFile}`);
   const accounts = await loadAccounts(outFile);
   const startLen = accounts.length;
+  const mailboxProvider =
+    inboxMode === "omm"
+      ? createOmmMailboxProvider(
+          new OutlookMailManagerClient({ baseUrl: ommBaseUrl, apiToken: ommToken }),
+          { excludedAccounts: accounts.map((account) => account.email).filter(Boolean) }
+        )
+      : undefined;
+  if (mailboxProvider) console.log("Using outlook-mail-manager inbox");
 
   let next = 0;
   let ok = 0;
@@ -108,6 +133,7 @@ async function run() {
                 birthday,
                 password: fixedPassword,
                 localpart: "hark",
+                mailboxProvider,
                 onStep: (s) => console.log(`  [${label}] ${s}`),
               })
             ),
@@ -121,7 +147,7 @@ async function run() {
         fail++;
         console.error(`[${label}] FAILED: ${e.message}`);
       }
-      // Be polite to mail.tm (rate limit) and Hark.
+      // Be polite to the inbox service and Hark.
       await sleep(1500);
     }
   }

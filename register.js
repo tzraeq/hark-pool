@@ -293,18 +293,28 @@ export async function createAccount(opts = {}) {
     localpart,
     password = randPassword(),
     birthday = "1995-06-15",
+    mailboxProvider,
     onStep = () => {},
   } = opts;
 
   onStep("mailbox");
-  const mailbox = await createMailboxFn({ domain, localpart });
+  const mailbox = mailboxProvider
+    ? await mailboxProvider.createMailbox({ domain, localpart })
+    : await createMailboxFn({ domain, localpart });
 
   onStep("request-magic-link");
+  const magicRequestedAt = Date.now();
   await requestMagicLink(mailbox.address);
 
   onStep("wait-magic-link");
-  const magicKey = USE_LOCAL_INBOX ? mailbox.address : mailbox.token;
-  const verifyUrl = await waitForMagicLinkFn(magicKey, {
+  const magicKey = mailboxProvider
+    ? mailbox.address
+    : USE_LOCAL_INBOX
+      ? mailbox.address
+      : mailbox.token;
+  const waitForMagicLink = mailboxProvider?.waitForMagicLink || waitForMagicLinkFn;
+  const verifyUrl = await waitForMagicLink(magicKey, {
+    since: magicRequestedAt,
     log: (m) => onStep(`  ${m}`),
   });
 
