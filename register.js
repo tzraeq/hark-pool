@@ -12,11 +12,15 @@
 // Usable as a module: `import { createAccount } from "./register.js"`.
 
 import { randomBytes } from "node:crypto";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 // All HTTP in this module goes through pfetch: direct when no proxy is set,
 // HTTP CONNECT tunnel when run under runWithProxy()/setProxy (see bulk.js).
 // Response subset used here (ok/status/headers.get/getSetCookie/text/json)
 // is supported by both paths.
 import { pfetch as fetch } from "./proxyfetch.js";
+import { OutlookMailManagerClient } from "./outlook-mail-manager.js";
+import { createOmmMailboxProvider } from "./omm-inbox.js";
 
 // Mailbox backend switch: INBOX=local uses the Gmail-backed REST inbox at
 // localhost:8899 (localinbox.js) instead of mail.tm. Default keeps mail.tm.
@@ -361,7 +365,7 @@ export async function createAccount(opts = {}) {
   };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const args = {};
   const argv = process.argv.slice(2);
   for (let i = 0; i < argv.length; i++) {
@@ -382,11 +386,23 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     }
   }
   const onStep = (s) => console.error(`[step] ${s}`);
+  const ommBaseUrl = args["omm-base-url"] || args["base-url"] || process.env.OMM_BASE_URL;
+  const ommToken = args["omm-token"] || args.token || process.env.OMM_API_TOKEN;
+  if ((ommBaseUrl && !ommToken) || (!ommBaseUrl && ommToken)) {
+    console.error("FAILED: OMM requires both a service URL and API token");
+    process.exit(1);
+  }
+  const mailboxProvider = ommBaseUrl
+    ? createOmmMailboxProvider(
+        new OutlookMailManagerClient({ baseUrl: ommBaseUrl, apiToken: ommToken })
+      )
+    : undefined;
   createAccount({
     domain: args.domain,
     localpart: args.localpart,
     password: args.password,
     birthday: args.birthday,
+    mailboxProvider,
     onStep,
   })
     .then((acct) => {
