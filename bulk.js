@@ -91,8 +91,8 @@ async function run() {
   const birthday = args.birthday || "1995-06-15";
   const fixedPassword = args.password;
   const connectUrl = args.connect;
-  const ommBaseUrl = args["omm-base-url"] || args["base-url"];
-  const ommToken = args["omm-token"] || args.token;
+  const ommBaseUrl = args["omm-base-url"] || args["base-url"] || process.env.OMM_BASE_URL;
+  const ommToken = args["omm-token"] || args.token || process.env.OMM_API_TOKEN;
   const inboxMode = String(
     args.inbox || (ommBaseUrl || ommToken ? "omm" : "mail.tm")
   ).toLowerCase();
