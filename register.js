@@ -12,6 +12,7 @@
 // Usable as a module: `import { createAccount } from "./register.js"`.
 
 import { randomBytes } from "node:crypto";
+import { appendFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 // All HTTP in this module goes through pfetch: direct when no proxy is set,
@@ -331,6 +332,11 @@ export async function createAccount(opts = {}) {
 
   onStep("birthday");
   await submitBirthday(cookieJar, birthday);
+  await appendFile(
+    new URL("./birthdays.txt", import.meta.url),
+    `${mailbox.address}----${birthday}\n`,
+    "utf8"
+  );
 
   onStep("session");
   const session = await getSession(cookieJar);

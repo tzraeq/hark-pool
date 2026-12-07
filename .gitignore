@@ -1,5 +1,6 @@
 # Sensitive data - never commit
 accounts-*.json
+birthdays.txt
 *.local.json
 *.log
 node_modules/
