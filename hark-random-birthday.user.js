@@ -1,14 +1,17 @@
 // ==UserScript==
 // @name         Hark 随机填写出生日期
 // @namespace    https://hark.com/
-// @version      2.3.0
-// @description  自动填写并提交生日，记住邮箱记录，提供复制 email 和复制全部的浮动按钮。
+// @version      2.4.0
+// @description  自动填写并提交生日，记住邮箱记录，提供复制 email、复制全部和复制名的浮动按钮。
 // @match        https://hark.com/framed-sign-in*
 // @run-at       document-idle
 // @grant        GM_registerMenuCommand
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_setClipboard
+// @grant        GM_getResourceText
+// @resource     harkMaleFirstNames https://cdn.jsdelivr.net/npm/@stdlib/datasets-male-first-names-en@0.2.3/data/names.json
+// @resource     harkFemaleFirstNames https://cdn.jsdelivr.net/npm/@stdlib/datasets-female-first-names-en@0.2.3/data/names.json
 // ==/UserScript==
 
 (() => {
@@ -45,6 +48,7 @@
   let notice;
   let noticeTimer;
   let copyTools;
+  let firstNames;
   const handledForms = new WeakMap();
   const submittedFlows = new Set();
 
@@ -234,13 +238,50 @@
     }
   }
 
+  function nameFromEmail(email) {
+    const fullName = email.split('@')[0].replace(/\d+$/, '');
+    if (!fullName) throw new Error('邮箱用户名中没有可复制的姓名。');
+    if (!firstNames) {
+      // @stdlib 姓名词库（Apache-2.0），由油猴通过 CDN 下载并缓存。
+      // 点击时才解析；较长的名字优先，避免把 Annabelle 匹配成 Ann。
+      try {
+        const names = ['harkMaleFirstNames', 'harkFemaleFirstNames'].flatMap((resource) => {
+          const data = JSON.parse(GM_getResourceText(resource));
+          if (!Array.isArray(data) || data.length === 0
+            || !data.every((name) => typeof name === 'string' && name.length > 0)) {
+            throw new Error('无效的姓名词库');
+          }
+          return data;
+        });
+        firstNames = [...new Set(names)].sort((a, b) => b.length - a.length)
+          .map((name) => ({ name, lower: name.toLowerCase() }));
+      } catch {
+        throw new Error('姓名词库未能加载，请更新或重新安装脚本后重试。');
+      }
+    }
+    const lower = fullName.toLowerCase();
+    return firstNames.find((item) => lower.startsWith(item.lower))?.name || fullName;
+  }
+
+  function copyFirstName() {
+    try {
+      const email = emailForCopy();
+      if (!email) throw new Error('请先输入或提交有效邮箱。');
+      const name = nameFromEmail(email);
+      GM_setClipboard(name, 'text');
+      showStatus(`已复制名：${name}`);
+    } catch (error) {
+      showStatus(`复制失败：${error.message}`, true);
+    }
+  }
+
   function ensureCopyTools() {
     if (!copyTools) {
       copyTools = document.createElement('div');
       copyTools.id = 'hark-birthday-copy-tools';
       copyTools.style.cssText = 'position:fixed;right:16px;bottom:84px;'
         + 'z-index:2147483646;display:block;pointer-events:none;';
-      // 隔离网站样式，避免网页按钮样式影响这两个工具按钮。
+      // 隔离网站样式，避免网页按钮样式影响工具按钮。
       const shadow = copyTools.attachShadow({ mode: 'open' });
       const style = document.createElement('style');
       style.textContent = '.tools{display:flex;flex-direction:column;gap:8px;}'
@@ -260,6 +301,7 @@
       for (const [label, title, handler] of [
         ['复制 email', '复制当前邮箱', copyEmailOnly],
         ['复制全部', '复制 email----yyyymmdd', copyAllInformation],
+        ['复制名', '匹配并复制 FirstName，未匹配时复制去掉末尾数字的姓名', copyFirstName],
       ]) {
         const button = document.createElement('button');
         button.type = 'button';
