@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hark 随机填写出生日期
 // @namespace    https://hark.com/
-// @version      2.4.0
+// @version      2.4.1
 // @description  自动填写并提交生日，记住邮箱记录，提供复制 email、复制全部和复制名的浮动按钮。
 // @match        https://hark.com/framed-sign-in*
 // @run-at       document-idle
@@ -22,6 +22,7 @@
     minAge: 25,
     maxAge: 40,
     autoSubmit: true,
+    submitDelayMs: 500,
   };
 
   const FORM_SELECTOR = 'form[data-testid="confirm-age"]';
@@ -345,6 +346,8 @@
   }
 
   async function submitBirthday(birthday, token, assertCurrent) {
+    // 填写完成后等待 500 毫秒，再重新检查表单、邮箱和按钮状态。
+    await new Promise((resolve) => setTimeout(resolve, CONFIG.submitDelayMs));
     // 等待页面校验完日期并启用 Continue；一次邮箱提交流程只自动点击一次。
     for (let attempt = 0; attempt < 30; attempt += 1) {
       assertCurrent();

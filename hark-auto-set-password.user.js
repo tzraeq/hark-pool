@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hark 自动设置密码
 // @namespace    https://auth.hark.com/
-// @version      1.0.1
+// @version      1.0.2
 // @description  在邮箱验证后的设置密码页面，自动填入指定密码并提交。
 // @match        https://auth.hark.com/api/auth/magic-link/verify*
 // @match        https://hark.com/set-password*
@@ -15,6 +15,7 @@
   // 在下面两侧引号之间填写你的密码，至少 8 个字符。
   // 例如：const PASSWORD = 'YourPassword123';
   const PASSWORD = '';
+  const SUBMIT_DELAY_MS = 500;
 
   let notice;
   let noticeTimer;
@@ -67,8 +68,9 @@
     let lastInput = fields.input;
     try {
       writePassword(lastInput);
+      let filledAt = performance.now();
       let ready;
-      // 等待网页处理输入事件和密码校验，最长约 3 秒。
+      // 填写后至少等待 500 毫秒，并等待网页校验，最长约 3 秒。
       for (let attempt = 0; attempt < 30; attempt += 1) {
         await new Promise((resolve) => setTimeout(resolve, 100));
         const current = getFields();
@@ -80,6 +82,7 @@
           lastInput = current.input;
           if (lastInput.value !== PASSWORD) {
             writePassword(lastInput);
+            filledAt = performance.now();
             continue;
           }
         }
@@ -89,7 +92,8 @@
         if (!current.input.checkValidity()) {
           throw new Error('密码未通过网页校验，请检查页面显示的密码要求。');
         }
-        if (!current.input.matches(':disabled') && !current.input.readOnly
+        if (performance.now() - filledAt >= SUBMIT_DELAY_MS
+          && !current.input.matches(':disabled') && !current.input.readOnly
           && !current.button.matches(':disabled')
           && current.button.getAttribute('aria-disabled') !== 'true'
           && current.input.getAttribute('aria-invalid') !== 'true') {
