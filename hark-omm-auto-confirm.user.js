@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hark OMM 自动打开确认邮件
 // @namespace    https://hark.com/
-// @version      1.1.0
+// @version      1.1.1
 // @description  确认提示出现后，主动同步 OMM 收件箱并在新标签页打开 Hark 验证链接。
 // @match        https://hark.com/framed-sign-in*
 // @run-at       document-idle
@@ -24,7 +24,7 @@
 
   const CONFIG = {
     pollIntervalMs: 10000,       // 每 10 秒查询一次。
-    syncWaitSeconds: 5,         // 每轮先触发高优先级同步，最多等待 5 秒（范围 1～30）。
+    syncWaitSeconds: 5,         // 每轮从请求同步开始至少等满 5 秒再查信（范围 1～30）。
     timeoutMs: 180000,          // 最长等待 3 分钟。
     requestTimeoutMs: 15000,
     limit: 20,
@@ -269,6 +269,7 @@
     const query = new URLSearchParams({
       account: current.email, sender: CONFIG.sender, wait_seconds: String(seconds),
     });
+    const requestedAt = performance.now();
     let response;
     try {
       // OMM 文档：wait_seconds > 0 会将该账号加入高优先级同步队列。
@@ -294,6 +295,13 @@
       throw error;
     }
     current.retryAfterMs = Math.max(0, Number(metadata?.retry_after_seconds) || 0) * 1000;
+    // 接口可能提前返回；补足从发起同步开始的等待时间，给后台收信留出时间。
+    const remainingWaitMs = Math.max(0, Math.ceil(seconds * 1000 - (performance.now() - requestedAt)));
+    if (remainingWaitMs > 0) {
+      showStatus(`同步请求已返回，等待满 ${seconds} 秒后检查邮件。`, true);
+      await wait(current, Math.max(0, Math.min(remainingWaitMs, current.deadline - Date.now())));
+      assertRunning(current);
+    }
   }
 
   async function poll(current) {
@@ -307,7 +315,8 @@
         attempt += 1;
         showStatus(`正在请求 OMM 同步 ${current.email}，第 ${attempt} 次。`, true);
         await refreshInbox(current);
-        showStatus(`同步请求已完成，正在检查 ${current.email} 的邮件。`, true);
+        if (Date.now() >= current.deadline) break;
+        showStatus(`正在检查 ${current.email} 的邮件。`, true);
         const query = new URLSearchParams({ account: current.email, limit: String(CONFIG.limit) });
         const messages = collection(await requestJSON(`messages?${query}`, current));
         messages.sort((a, b) => (receivedAt(b) || 0) - (receivedAt(a) || 0));
