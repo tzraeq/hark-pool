@@ -10,7 +10,7 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
-// @connect      *
+// @connect      mail.agent.xubi.org
 // ==/UserScript==
 
 (() => {
