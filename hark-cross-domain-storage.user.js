@@ -1,15 +1,20 @@
 // ==UserScript==
 // @name         Hark 跨域记录存储
 // @namespace    https://hark.com/
-// @version      1.5.0
-// @description  Hark 加载1秒后自动填入并提交 mail 最后勾选的邮箱，生日确认后复制保存记录，在邮件账号页实时显示。
-// @match        https://hark.com/framed-sign-in*
+// @version      1.6.1
+// @description  跨域同步邮箱和生日记录，Hark 首次问名3秒后按生日脚本的规则自动回复 FirstName。
+// @match        https://hark.com/*
 // @match        https://mail.agent.xubi.org/*
 // @run-at       document-start
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
 // @grant        GM_setClipboard
+// @grant        GM_getResourceText
+// @resource     harkMaleFirstNames https://cdn.jsdelivr.net/npm/@stdlib/datasets-male-first-names-en@0.2.3/data/names.json
+// @resource     harkFemaleFirstNames https://cdn.jsdelivr.net/npm/@stdlib/datasets-female-first-names-en@0.2.3/data/names.json
+// @sandbox      raw
+// @inject-into  page
 // ==/UserScript==
 
 (() => {
@@ -20,8 +25,12 @@
   const SELECTED_EMAIL_KEY = 'hark.mail.selected-email.v1';
 
   if (location.hostname === 'hark.com') {
-    initPageCollector();
-    initEmailAutofill();
+    if (location.pathname.startsWith('/framed-sign-in')) {
+      initPageCollector();
+      initEmailAutofill();
+    } else if (window.top === window.self) {
+      initChatNameReply();
+    }
     return;
   }
 
@@ -30,6 +39,197 @@
     document.addEventListener('DOMContentLoaded', initHistoryPanel, { once: true });
   } else {
     initHistoryPanel();
+  }
+
+  function initChatNameReply() {
+    const REPLY_KEY = 'hark.onboarding.first-name.v1.';
+    const log = (...args) => console.log('[Hark姓名]', ...args);
+    const onChat = () => /^\/chat\/?$/.test(location.pathname);
+    let entry;
+    let resources;
+    let run;
+    let firstNames;
+    const attempted = new Set();
+
+    function isUiAsset(url) {
+      return (url.origin === location.origin || url.origin === 'https://assets.hark.com')
+        && /^\/assets\/[^/]+\.js$/.test(url.pathname);
+    }
+
+    function nameFromEmail(email) {
+      // 与生日脚本的“复制名”相同：去掉尾部数字，优先匹配最长的英文名。
+      const fullName = email.split('@')[0].replace(/\d+$/, '');
+      if (!fullName) throw new Error('邮箱用户名中没有可用的姓名。');
+      if (!firstNames) {
+        const names = ['harkMaleFirstNames', 'harkFemaleFirstNames'].flatMap((resource) => {
+          const data = JSON.parse(GM_getResourceText(resource));
+          if (!Array.isArray(data) || data.length === 0
+            || !data.every((name) => typeof name === 'string' && name.length > 0)) {
+            throw new Error('姓名词库未能加载，请更新或重新安装脚本后重试。');
+          }
+          return data;
+        });
+        firstNames = [...new Set(names)].sort((a, b) => b.length - a.length)
+          .map((name) => ({ name, lower: name.toLowerCase() }));
+      }
+      const lower = fullName.toLowerCase();
+      return firstNames.find((item) => lower.startsWith(item.lower))?.name || fullName;
+    }
+
+    function nameQuestion(store) {
+      const state = store.getState();
+      if (!onChat() || !state.conversationId || state.initialSnapshotIds == null
+        || state.pending?.length || !state.confirmed?.log) return null;
+      const messages = state.confirmed.log.filter((row) => row.kind === 'message')
+        .map((row) => state.confirmed.messages[row.id]);
+      const [greeting, question] = messages;
+      if (greeting?.role !== 'assistant' || greeting.onboarding?.step !== 'launchGreeting'
+        || question?.role !== 'assistant' || question.onboarding?.awaitsReply !== true
+        || typeof question.content !== 'string' || !question.content.trim() || !question.id
+        || messages.some((row) => !row || row.role === 'user')
+        || Object.values(state.projection?.messages ?? {}).some((row) => row?.role === 'user')
+        || document.querySelector('textarea[data-testid="chat-input"]')?.value.trim()) return null;
+      return { conversationId: state.conversationId, questionId: question.id };
+    }
+
+    async function reply(current, store, api, auth) {
+      const target = nameQuestion(store);
+      if (run !== current || current.busy || !target) return;
+      const attemptKey = `${target.conversationId}.${target.questionId}`;
+      if (attempted.has(attemptKey)) return;
+      current.busy = true;
+      try {
+        // 首次问名后等待3秒，让开场消息先显示完毕。
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        if (run !== current) return;
+        // 使用 Hark 的实际登录账号，避免 mail 勾选其他账号后串用姓名。
+        const { data, error } = await auth.getSession();
+        const user = data?.user;
+        if (error || !user?.id || user.isAnonymous || !/^[^\s@]+@[^\s@]+$/.test(user.email ?? '')) {
+          throw new Error('无法确认当前登录账号的邮箱。');
+        }
+        const key = REPLY_KEY + user.id + '.' + target.conversationId;
+        if (GM_getValue(key, null)?.sent) return;
+        const name = nameFromEmail(user.email);
+        // 固定请求键让刷新、重连和多个标签页都指向同一次发送。
+        const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256',
+          new TextEncoder().encode(key + '.' + target.questionId))).slice(0, 16);
+        bytes[6] = (bytes[6] & 15) | 64;
+        bytes[8] = (bytes[8] & 63) | 128;
+        const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+        const idempotencyKey = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}`
+          + `-${hex.slice(16, 20)}-${hex.slice(20)}`;
+        // 等待期间可能出现手动回复、切换页面或输入草稿，发送前再确认一次。
+        const latest = nameQuestion(store);
+        if (run !== current || latest?.conversationId !== target.conversationId
+          || latest.questionId !== target.questionId || GM_getValue(key, null)?.sent) return;
+        attempted.add(attemptKey);
+        await api.messages.sendMessage.mutate({
+          conversationId: target.conversationId,
+          expectedUserId: user.id,
+          message: name,
+          idempotencyKey,
+        });
+        GM_setValue(key, { sent: true, name });
+        log('已回复 FirstName：', name);
+      } catch (error) {
+        attempted.add(attemptKey);
+        log('自动回复未完成，刷新页面可重试：', error.message);
+      } finally {
+        current.busy = false;
+      }
+    }
+
+    async function connect(current) {
+      try {
+        // 沿用聊天事件脚本的方式，从本页主程序识别实际模块，不固定构建文件名。
+        const response = await fetch(entry.href, {
+          credentials: 'omit', cache: 'force-cache', redirect: 'error', signal: current.controller.signal,
+        });
+        if (!response.ok) throw new Error('无法读取 Hark 主程序。');
+        const source = await response.text();
+        const bindings = new Map();
+        for (const match of source.matchAll(/\bimport\s*\{([^{}]*)\}\s*from\s*["']([^"']+)["']/g)) {
+          for (const part of match[1].split(',')) {
+            const [name, alias = name] = part.trim().split(/\s+as\s+/);
+            bindings.set(alias, { file: match[2], name });
+          }
+        }
+        const patterns = [
+          /([$\w]+)\s*\.\s*getState\s*\(\s*\)\s*\.\s*projection\s*\.\s*activeActivity\b/,
+          /([$\w]+)\.messages\.sendMessage\.mutate\b/,
+          /([$\w]+)\.getSession\(/,
+        ];
+        const [store, api, auth] = await Promise.all(patterns.map(async (pattern) => {
+          const binding = bindings.get(source.match(pattern)?.[1]);
+          if (!binding) throw new Error('未识别此版本的聊天接口。');
+          const url = new URL(binding.file, entry);
+          if (!isUiAsset(url)) throw new Error('聊天模块地址不匹配。');
+          const module = await import(url.href);
+          return module[binding.name];
+        }));
+        if (typeof store?.subscribe !== 'function' || typeof store.getState !== 'function'
+          || typeof api?.messages?.sendMessage?.mutate !== 'function' || typeof auth?.getSession !== 'function') {
+          throw new Error('Hark 聊天接口已变化。');
+        }
+        if (run !== current) return;
+        current.check = () => {
+          void reply(current, store, api, auth).catch((error) => log('无法读取会话消息：', error.message));
+        };
+        current.off = store.subscribe(current.check);
+        log('已监听首次问名消息。');
+        // 首次快照里的两条消息也检查，避免订阅建立之前已收到开场消息。
+        current.check();
+      } catch (error) {
+        if (run === current) log('无法监听首次问名消息：', error.message);
+      }
+    }
+
+    function leave() {
+      const current = run;
+      run = null;
+      current?.controller.abort();
+      current?.off?.();
+    }
+
+    function syncRoute() {
+      if (!onChat()) { leave(); return; }
+      if (!run && entry) {
+        run = { controller: new AbortController(), busy: false };
+        void connect(run);
+      }
+      run?.check?.();
+    }
+
+    function findEntry(entries) {
+      for (const item of entries) {
+        const url = new URL(item.name);
+        if (!isUiAsset(url) || !/^\/assets\/main-[\w-]+\.js$/.test(url.pathname)) continue;
+        entry = url;
+        resources?.disconnect();
+        syncRoute();
+        return;
+      }
+    }
+
+    function start() {
+      if (!entry && !resources) {
+        resources = new PerformanceObserver((list) => findEntry(list.getEntries()));
+        resources.observe({ type: 'resource', buffered: true });
+        findEntry(performance.getEntriesByType('resource'));
+      }
+      syncRoute();
+    }
+
+    window.navigation?.addEventListener('currententrychange', syncRoute);
+    window.addEventListener('popstate', syncRoute);
+    window.addEventListener('pageshow', start);
+    window.addEventListener('pagehide', () => {
+      resources?.disconnect();
+      resources = null;
+      leave();
+    });
+    start();
   }
 
   function initPageCollector() {
