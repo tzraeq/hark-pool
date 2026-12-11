@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Hark OMM -> 注册
 // @namespace    https://hark.com/
-// @version      1.7.8
-// @description  跨域同步邮箱和生日记录，可配置首次问名回复延迟，在 Hark 右下角实时显示 Token 额度。
+// @version      1.7.9
+// @description  点击邮箱图标用隐私模式打开 Hark，跨域同步邮箱和生日记录，可配置问名回复延迟并实时显示 Token 额度。
 // @match        https://hark.com/*
 // @match        https://mail.agent.xubi.org/*
 // @run-at       document-start
@@ -10,6 +10,7 @@
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
 // @grant        GM_setClipboard
+// @grant        GM_openInTab
 // @grant        GM_getResourceText
 // @grant        unsafeWindow
 // @resource     harkMaleFirstNames https://cdn.jsdelivr.net/npm/@stdlib/datasets-male-first-names-en@0.2.3/data/names.json
@@ -102,7 +103,7 @@
       hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hour12: false,
     });
     const log = (...args) => console.log('[Hark额度]', timeFormat.format(new Date()), ...args);
-    log('v1.7.8 已加载，监听页面自发的 summary；仅手动刷新时主动查询。');
+    log('v1.7.9 已加载，监听页面自发的 summary；仅手动刷新时主动查询。');
     if (page.__harkTokenSummaryWatcher) {
       log('检测到已有额度监听，复用原监听；请检查是否同时启用了多个版本。');
       return;
@@ -538,7 +539,7 @@
       if (!/^[^\s@]+@[^\s@]+$/.test(email)) return;
       const input = document.querySelector('input[data-testid="entry-input"]');
       if (!input || input.disabled || input.readOnly) return;
-      // 同一条选择只填一次，后续 DOM 更新不覆盖用户手动修改。
+      // 同一个邮箱只填一次，后续 DOM 更新不覆盖用户手动修改。
       if (input !== filledInput || email !== filledEmail) {
         filledInput = input;
         filledEmail = email;
@@ -582,40 +583,22 @@
     scheduleFill();
   }
 
-  function initMailSelectionSync() {
-    let timer;
-
-    function syncSelectedEmail() {
-      timer = undefined;
-      if (location.hash !== '#accounts' || !document.querySelector('.account-table')) return;
-      const checkbox = Array.from(document.querySelectorAll(
-        '.account-table .account-row-select input[type="checkbox"]:checked',
-      )).pop();
-      const value = checkbox?.closest('.account-row')
+  function initMailAccountLaunch() {
+    const style = new CSSStyleSheet();
+    style.replaceSync('.account-table .account-identity .account-avatar{cursor:pointer;}');
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, style];
+    document.addEventListener('click', (event) => {
+      if (location.hash !== '#accounts') return;
+      const icon = event.target.closest?.('.account-table .account-identity .account-avatar');
+      if (!icon) return;
+      const email = icon.closest('.account-row')
         ?.querySelector('.account-identity strong')?.textContent.trim() || '';
-      const email = /^[^\s@]+@[^\s@]+$/.test(value) ? value : '';
-      if (GM_getValue(SELECTED_EMAIL_KEY, '') !== email) GM_setValue(SELECTED_EMAIL_KEY, email);
-    }
-
-    function scheduleSync() {
-      if (timer !== undefined) return;
-      // 等页面完成复选框和全选状态的更新后，再读取当前列表。
-      timer = setTimeout(syncSelectedEmail, 0);
-    }
-
-    document.addEventListener('change', (event) => {
-      if (event.target.matches?.('input[type="checkbox"]')) scheduleSync();
+      if (!/^[^\s@]+@[^\s@]+$/.test(email)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      GM_setValue(SELECTED_EMAIL_KEY, email);
+      GM_openInTab('https://hark.com/framed-sign-in?theme=dark', { active: true, incognito: true });
     }, true);
-    window.addEventListener('hashchange', scheduleSync);
-    window.addEventListener('focus', scheduleSync);
-    new MutationObserver(scheduleSync).observe(document, {
-      childList: true,
-      subtree: true,
-      characterData: true,
-      attributes: true,
-      attributeFilter: ['checked'],
-    });
-    syncSelectedEmail();
   }
 
   function initHistoryPanel() {
@@ -742,6 +725,6 @@
     window.addEventListener('focus', syncPanel);
     new MutationObserver(syncPanel).observe(document.body || document.documentElement, { childList: true });
     syncPanel();
-    initMailSelectionSync();
+    initMailAccountLaunch();
   }
 })();
