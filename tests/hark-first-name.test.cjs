@@ -9,7 +9,7 @@ const { webcrypto } = require('node:crypto');
 const source = fs.readFileSync(path.join(__dirname, '..', 'hark-cross-domain-storage.user.js'), 'utf8');
 const main = 'import {s as Ft} from "./chat.js"; import {t as Lu} from "./api.js";'
   + 'import {ot as ue} from "./auth.js";'
-  + 'function page() { Ft.getState().projection.activeActivity; Lu.messages.sendMessage.mutate({}); ue.getSession(); }';
+  + 'function page() { Ft.getState().projection.activeActivity; Lu.messages.sendMessage.mutate({}); ue.getSession(); Lu.billing.autoTopup.get.query(); }';
 const greeting = { id: 'greeting', role: 'assistant', content: '嘿，我是 Hark。', onboarding: { step: 'launchGreeting' } };
 const question = { id: 'question', role: 'assistant', content: '你叫什么名字？', onboarding: { awaitsReply: true } };
 const answer = { id: 'answer', role: 'user', content: 'Marie' };
@@ -30,6 +30,7 @@ async function until(check) {
 function fixture(options = {}) {
   const values = options.values ?? new Map();
   const calls = [];
+  const summaryCalls = [];
   const logs = [];
   const listeners = new Set();
   const draft = { value: options.draft ?? '' };
@@ -52,6 +53,9 @@ function fixture(options = {}) {
     'api.js': { t: { messages: { sendMessage: { mutate: async request => {
       calls.push({ ...request });
       return options.send?.(request) ?? { messageId: 'sent' };
+    } } }, billing: { summary: { query: (...args) => {
+      summaryCalls.push(args);
+      return {};
     } } } } },
     'auth.js': { ot: { getSession: options.session ?? (async () => ({
       data: { user: { id: options.userId ?? 'user', email: options.email ?? 'annabellesmith123@example.com', isAnonymous: false } },
@@ -61,7 +65,7 @@ function fixture(options = {}) {
     window, location, URL, TextEncoder, crypto: webcrypto, AbortController,
     // Fast-forward the delay in other cases; the timing test uses the real timer.
     setTimeout: options.setTimeout ?? ((callback) => setTimeout(callback, 0)),
-    console: { log: (...args) => logs.push(args.join(' ')) },
+    console: { log: (...args) => logs.push(args.join(' ')), warn: (...args) => logs.push(args.join(' ')) },
     document: { querySelector: () => draft },
     performance: { getEntriesByType: () => [{ name: 'https://hark.com/assets/main-fixture.js' }] },
     PerformanceObserver: class { observe() {} disconnect() {} },
@@ -88,7 +92,7 @@ function fixture(options = {}) {
     },
   }).runInContext(context);
   return {
-    values, calls, logs, draft, listeners,
+    values, calls, summaryCalls, logs, draft, listeners,
     ready: () => until(() => logs.some(line => line.includes('已监听') || line.includes('无法监听'))),
     sent: () => until(() => logs.some(line => line.includes('已回复') || line.includes('未完成'))),
     emit(next = state) { state = next; for (const callback of listeners) callback(next); },
@@ -110,23 +114,25 @@ test('the editable delay is expressed in seconds and accepts fractional or zero 
   }
 });
 
-test('waits three seconds before sending, without duplicating or resetting the timer on events', async () => {
+test('waits eight seconds before sending without resetting the timer or querying quotas', async () => {
   let sentAt;
   const startedAt = Date.now();
   const h = fixture({ setTimeout, send: () => { sentAt = Date.now(); } });
   await h.ready();
   h.emit(); h.emit();
-  await new Promise(resolve => setTimeout(resolve, 2800));
+  await new Promise(resolve => setTimeout(resolve, 7800));
   assert.equal(h.calls.length, 0);
+  assert.equal(h.summaryCalls.length, 0);
   h.emit();
   await h.sent();
   assert.equal(h.calls.length, 1);
-  assert.ok(sentAt - startedAt >= 3000);
-  assert.ok(sentAt - startedAt < 5000, 'events must not restart the delay');
+  assert.equal(h.summaryCalls.length, 0);
+  assert.ok(sentAt - startedAt >= 8000);
+  assert.ok(sentAt - startedAt < 10000, 'events must not restart the delay');
 });
 
 for (const change of ['manual answer', 'draft', 'route', 'conversation']) {
-  test(`cancels sending if a ${change} appears during the three-second delay`, async () => {
+  test(`cancels sending if a ${change} appears during the delay`, async () => {
     let finishDelay;
     const h = fixture({ setTimeout: resolve => { finishDelay = resolve; } });
     await until(() => finishDelay);
@@ -137,8 +143,23 @@ for (const change of ['manual answer', 'draft', 'route', 'conversation']) {
     finishDelay();
     await pause();
     assert.equal(h.calls.length, 0);
+    assert.equal(h.summaryCalls.length, 0);
   });
 }
+
+test('does not query quotas while the name send is pending or after it completes', async () => {
+  let finishSend;
+  const h = fixture({ send: () => new Promise(resolve => { finishSend = resolve; }) });
+  await until(() => h.calls.length === 1);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.values.size, 0, 'the name send has not completed');
+  h.emit(); h.emit(); await pause();
+  assert.equal(h.summaryCalls.length, 0);
+  finishSend({ messageId: 'sent' });
+  await h.sent();
+  assert.equal(h.summaryCalls.length, 0);
+  assert.equal(h.values.get('hark.onboarding.first-name.v1.user.conversation').sent, true);
+});
 
 test('initial ready snapshot replies with the birthday script name, using the logged-in email', async () => {
   const h = fixture({ values: new Map([['hark.mail.selected-email.v1', 'john999@example.com']]) });
@@ -163,6 +184,35 @@ test('waits for the snapshot, both greetings, and pending operations to finish',
   assert.equal(h.calls.length, 1);
 });
 
+test('logs message snapshots, updates and send timing without repeating unchanged messages', async () => {
+  let finishDelay;
+  const h = fixture({ state: snapshot([greeting]), setTimeout: resolve => { finishDelay = resolve; } });
+  const messageLogs = () => h.logs.filter(line => line.startsWith('[Hark消息]'));
+  await h.ready();
+  assert.equal(messageLogs().length, 1);
+  assert.ok(messageLogs()[0].includes('初始读取') && messageLogs()[0].includes(JSON.stringify(greeting)));
+  assert.match(messageLogs()[0], /\d{2}:\d{2}:\d{2}\.\d{3}/);
+  assert.equal(finishDelay, undefined, 'one greeting must not start the name timer');
+  h.emit(); h.emit();
+  assert.equal(messageLogs().length, 1);
+  h.emit(snapshot());
+  assert.equal(messageLogs().length, 2);
+  assert.ok(messageLogs()[1].includes('状态更新') && messageLogs()[1].includes(JSON.stringify(question)));
+  const scheduled = h.logs.findIndex(line => line.includes('开始等待 8 秒'));
+  assert.ok(scheduled > h.logs.indexOf(messageLogs()[1]));
+  assert.equal(h.calls.length, 0);
+  const updated = { ...question, content: '你的名字是什么？' };
+  h.emit(snapshot([greeting, updated])); h.emit();
+  assert.equal(messageLogs().length, 3);
+  assert.ok(messageLogs()[2].includes(JSON.stringify(updated)));
+  finishDelay();
+  await h.sent();
+  assert.equal(h.calls.length, 1);
+  const sending = h.logs.findIndex(line => line.includes('开始发送 FirstName'));
+  const sent = h.logs.findIndex(line => line.includes('已回复 FirstName'));
+  assert.ok(sending > scheduled && sent > sending);
+});
+
 test('repeated events, route changes and restoring a page do not repeat the reply', async () => {
   const h = fixture(); await h.sent();
   for (let i = 0; i < 5; i += 1) h.emit();
@@ -177,6 +227,7 @@ test('persistent state suppresses a reply even if a refreshed snapshot still has
   const first = fixture(); await first.sent();
   const refresh = fixture({ values: first.values }); await refresh.ready(); await pause();
   assert.equal(refresh.calls.length, 0);
+  assert.equal(refresh.summaryCalls.length, 0);
 });
 
 for (const [description, state] of [

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Hark OMM -> 注册
 // @namespace    https://hark.com/
-// @version      1.7.2
+// @version      1.7.8
 // @description  跨域同步邮箱和生日记录，可配置首次问名回复延迟，在 Hark 右下角实时显示 Token 额度。
 // @match        https://hark.com/*
 // @match        https://mail.agent.xubi.org/*
@@ -21,7 +21,7 @@
 (() => {
   'use strict';
 
-  const FIRST_NAME_REPLY_DELAY_SECONDS = 3; // 自动回复姓名前等待的秒数，可手动修改。
+  const FIRST_NAME_REPLY_DELAY_SECONDS = 8; // 自动回复姓名前等待的秒数，可手动修改。
 
   // 两个域名都运行本脚本，因此访问的是本脚本自己的同一份 GM 存储。
   const HISTORY_KEY = 'hark.birthdays.copy-history.v1';
@@ -98,7 +98,15 @@
 
   function initTokenSummary(loadModule) {
     const page = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
-    if (page.__harkTokenSummaryWatcher) return;
+    const timeFormat = new Intl.DateTimeFormat('zh-CN', {
+      hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hour12: false,
+    });
+    const log = (...args) => console.log('[Hark额度]', timeFormat.format(new Date()), ...args);
+    log('v1.7.8 已加载，监听页面自发的 summary；仅手动刷新时主动查询。');
+    if (page.__harkTokenSummaryWatcher) {
+      log('检测到已有额度监听，复用原监听；请检查是否同时启用了多个版本。');
+      return;
+    }
     page.__harkTokenSummaryWatcher = true;
     const originalFetch = page.fetch;
     const onAppPage = () => /^\/(?:chat|settings|projects?)(?:\/|$)/.test(location.pathname);
@@ -113,8 +121,8 @@
     let updatedAt;
     let panel;
     let loading = false;
-    let loadAttempted = false;
-    let status = '正在读取额度…';
+    let callingSource;
+    let status = '等待页面查询额度，可手动刷新';
 
     function render() {
       try { renderPanel(); } catch (error) { console.warn('[Hark额度] 浮窗显示失败：', error.message); }
@@ -176,11 +184,14 @@
     }
 
     page.fetch = function (...args) {
+      const source = callingSource ?? '页面或其他脚本';
       const request = originalFetch.apply(this, args);
       let url;
       try { url = new URL(args[0]?.url ?? args[0], location.origin); } catch { return request; }
       if (url.origin !== location.origin || url.pathname !== '/api/billing/summary') return request;
       const version = ++requested;
+      log(`[${source}] summary 请求 #${version}`, url.href);
+      if (!callingSource) log('外部请求发起栈：', new Error().stack);
       status = '正在读取额度…';
       render();
       // 只读响应副本，原请求的 Promise、响应正文和错误仍交给 Hark 自己处理。
@@ -198,36 +209,50 @@
         received = version;
         tokens = value;
         updatedAt = new Date();
-        status = `更新于 ${dateFormat.format(updatedAt)}`;
+        status = `更新于 ${dateFormat.format(updatedAt)} · ${source}`;
+        log(`[${source}] summary 响应 #${version}`, JSON.stringify(value));
         render();
       }).catch((error) => {
         if (version < received) return;
         received = version;
         status = '额度读取失败，请点击刷新重试';
-        console.warn('[Hark额度]', error.message);
+        console.warn('[Hark额度]', timeFormat.format(new Date()), `[${source}]`, error.message);
         render();
       });
       return request;
     };
 
     async function load() {
-      if (loading || requested > received) return;
+      const source = '手动刷新';
+      if (loading || requested > received) {
+        log(`[${source}] 已有 summary 请求进行中，复用其响应。`);
+        return;
+      }
+      log(`[${source}] 准备查询 summary。`);
       loading = true;
-      loadAttempted = true;
       status = '正在读取额度…';
       render();
       const version = requested;
       try {
         const api = await loadModule(/([$\w]+)\.billing\./);
         if (typeof api?.billing?.summary?.query !== 'function') throw new Error('Hark 额度接口已变化。');
-        if (!onAppPage() || requested !== version) return;
+        if (!onAppPage()) { log(`[${source}] 已离开应用页面，取消查询。`); return; }
+        if (requested !== version) {
+          log(`[${source}] 已有新的 summary 请求，复用其响应。`);
+          return;
+        }
         // 调用网页自身的查询函数，URL、请求头、凭据和超时均由 Hark 生成。
-        await api.billing.summary.query();
+        log(`[${source}] 调用网页原生 billing.summary.query()。`);
+        let querying;
+        callingSource = source;
+        try { querying = api.billing.summary.query(); }
+        finally { callingSource = undefined; }
+        await querying;
       } catch (error) {
         // 已发出的请求由上面的响应监听按顺序处理，避免旧错误覆盖新结果。
         if (requested === version) {
           status = '额度读取失败，请点击刷新重试';
-          console.warn('[Hark额度]', error.message);
+          console.warn('[Hark额度]', timeFormat.format(new Date()), `[${source}]`, error.message);
         }
       } finally {
         loading = false;
@@ -238,7 +263,6 @@
     function start() {
       if (!document.body || !onAppPage()) return;
       render();
-      if (!requested && !loadAttempted) void load();
     }
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
@@ -249,7 +273,10 @@
 
   function initChatNameReply(loadModule) {
     const REPLY_KEY = 'hark.onboarding.first-name.v1.';
-    const log = (...args) => console.log('[Hark姓名]', ...args);
+    const timeFormat = new Intl.DateTimeFormat('zh-CN', {
+      hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hour12: false,
+    });
+    const log = (...args) => console.log('[Hark姓名]', timeFormat.format(new Date()), ...args);
     const onChat = () => /^\/chat\/?$/.test(location.pathname);
     let run;
     let firstNames;
@@ -298,6 +325,7 @@
       if (attempted.has(attemptKey)) return;
       current.busy = true;
       try {
+        log(`检测到第二条问名消息，开始等待 ${FIRST_NAME_REPLY_DELAY_SECONDS} 秒：`, target.questionId);
         // 首次问名后按顶部配置等待，让开场消息先显示完毕。
         await new Promise((resolve) => setTimeout(resolve, FIRST_NAME_REPLY_DELAY_SECONDS * 1000));
         if (run !== current) return;
@@ -323,6 +351,7 @@
         if (run !== current || latest?.conversationId !== target.conversationId
           || latest.questionId !== target.questionId || GM_getValue(key, null)?.sent) return;
         attempted.add(attemptKey);
+        log('开始发送 FirstName：', name);
         await api.messages.sendMessage.mutate({
           conversationId: target.conversationId,
           expectedUserId: user.id,
@@ -353,13 +382,27 @@
           throw new Error('Hark 聊天接口已变化。');
         }
         if (run !== current) return;
-        current.check = () => {
+        const printed = new Map();
+        current.check = (source = '状态更新') => {
+          const state = store.getState();
+          const rows = state.confirmed?.log?.filter((row) => row.kind === 'message') ?? [];
+          for (const [index, row] of rows.entries()) {
+            const message = state.confirmed.messages[row.id];
+            if (!message) continue;
+            const key = `${state.conversationId}.${row.id}`;
+            const value = JSON.stringify(message);
+            if (printed.get(key) === value) continue;
+            printed.set(key, value);
+            // 输出当时的完整 JSON，避免控制台展开对象时看到后来变化的内容。
+            console.log('[Hark消息]', timeFormat.format(new Date()), source,
+              `会话 ${state.conversationId} / 第 ${index + 1} 条`, value);
+          }
           void reply(current, store, api, auth).catch((error) => log('无法读取会话消息：', error.message));
         };
-        current.off = store.subscribe(current.check);
+        current.off = store.subscribe(() => current.check());
         log('已监听首次问名消息。');
         // 首次快照里的两条消息也检查，避免订阅建立之前已收到开场消息。
-        current.check();
+        current.check('初始读取');
       } catch (error) {
         if (run === current) log('无法监听首次问名消息：', error.message);
       }
@@ -377,7 +420,7 @@
         run = { busy: false };
         void connect(run);
       }
-      run?.check?.();
+      run?.check?.('路由检查');
     }
 
     window.navigation?.addEventListener('currententrychange', syncRoute);
@@ -609,8 +652,10 @@
       + '.copy:hover:not(:disabled){background:#005a9e;border-color:#005a9e;}'
       + 'button:disabled{opacity:.45;cursor:default;}'
       + 'button:focus-visible,textarea:focus-visible{outline:2px solid #0866b366;outline-offset:2px;}'
+      + '.notice{flex-shrink:0;margin:0 12px 10px;padding:8px 10px;'
+      + 'border:1px solid #e8c864;border-radius:5px;background:#fff8df;color:#745000;line-height:1.6;}'
       + 'textarea{display:block;flex:1;width:calc(100% - 24px);'
-      + 'min-height:min(240px,calc(100vh - 128px));'
+      + 'min-height:0;'
       + 'margin:0 12px;padding:10px;border:1px solid var(--line,#ccd4db);'
       + 'border-radius:5px;resize:none;outline:none;background:#f8fafc;'
       + 'color:var(--ink,#17212b);font:13px/1.75 "Cascadia Code",Consolas,monospace;'
@@ -630,6 +675,11 @@
     count.className = 'count';
     count.textContent = '0 条';
     count.setAttribute('aria-live', 'polite');
+    const notice = document.createElement('p');
+    notice.id = 'hark-incognito-storage-notice';
+    notice.className = 'notice';
+    notice.setAttribute('role', 'note');
+    notice.textContent = '必须在油猴设置中先将「配置模式」选为「高级」，再将「在隐身模式中保存数据」选为「永久」。';
     const textarea = document.createElement('textarea');
     textarea.id = 'history-records';
     textarea.readOnly = true;
@@ -660,7 +710,7 @@
     footer.append(hint, shortcut);
     actions.append(copy);
     header.append(title, count, actions);
-    group.append(header, textarea, footer);
+    group.append(header, notice, textarea, footer);
     shadow.adoptedStyleSheets = [style];
     shadow.append(group);
 

@@ -30,6 +30,19 @@ async function browserChecks(source, viewportWidth, bootstrap, unavailable) {
   const imports = [];
   const nativeCalls = [];
   const nativeRequests = [];
+  const logs = [];
+  const sentNames = [];
+  const replyTimers = [];
+  const values = new Map();
+  const messages = {
+    greeting: { id: 'greeting', role: 'assistant', onboarding: { step: 'launchGreeting' } },
+    question: { id: 'question', role: 'assistant', content: '你叫什么名字？', onboarding: { awaitsReply: true } },
+  };
+  const chat = {
+    conversationId: 'conversation', initialSnapshotIds: new Set(Object.keys(messages)), pending: [],
+    confirmed: { messages, log: Object.keys(messages).map(id => ({ id, kind: 'message' })) },
+    projection: { messages },
+  };
   const page = bootstrap ? {} : window;
   const sandboxFetch = window.fetch;
   const fixtureLocation = {
@@ -50,10 +63,15 @@ async function browserChecks(source, viewportWidth, bootstrap, unavailable) {
       if (!response.ok) throw new Error(`Native API: HTTP ${response.status}`);
       return response.json();
     });
-  } } }, messages: { sendMessage: { mutate() {} } } };
+  } } }, messages: { sendMessage: { mutate(request) {
+    sentNames.push(request);
+    return Promise.resolve({ messageId: 'sent' });
+  } } } };
   const modules = {
-    'chat.js': { s: { getState: () => ({}), subscribe: () => () => {} } },
-    'api.js': { t: api }, 'auth.js': { ot: { getSession() {} } },
+    'chat.js': { s: { getState: () => chat, subscribe: () => () => {} } },
+    'api.js': { t: api }, 'auth.js': { ot: { getSession: async () => ({
+      data: { user: { id: 'user', email: 'marie123@example.com' } },
+    }) } },
   };
   const entry = 'https://assets.hark.com/assets/main-fixture.js';
   const main = 'import {s as Ft} from "./chat.js"; import {t as Lu} from "./api.js";'
@@ -67,13 +85,18 @@ async function browserChecks(source, viewportWidth, bootstrap, unavailable) {
   };
   // VM tests exercise import() itself; this UI fixture supplies the same exported objects.
   const install = () => new Function('location', 'unsafeWindow', 'performance', 'PerformanceObserver',
-    'fetch', 'importFixture', source.replace('await import(url.href)', 'await importFixture(url.href)'))(
+    'fetch', 'importFixture', 'setTimeout', 'GM_getValue', 'GM_setValue', 'GM_getResourceText', 'console',
+    source.replace('await import(url.href)', 'await importFixture(url.href)'))(
     fixtureLocation, page, { getEntriesByType: () => [{ name: entry }] },
     class { observe() {} disconnect() {} }, fetchEntry, async url => {
       imports.push(url);
       check(new URL(url).origin === 'https://assets.hark.com', 'imports use the page asset origin');
       return modules[new URL(url).pathname.split('/').pop()];
     },
+    (callback, milliseconds) => replyTimers.push({ callback, milliseconds }),
+    (key, fallback) => values.has(key) ? values.get(key) : fallback,
+    (key, value) => values.set(key, value), () => JSON.stringify(['Marie']),
+    { log: (...args) => logs.push(args.join(' ')), warn: (...args) => logs.push(args.join(' ')) },
   );
   const panel = () => document.querySelector('#hark-token-summary');
   const field = (prefix, selector) => panel().shadowRoot.querySelector(`[data-meter="${prefix}"] ${selector}`).textContent;
@@ -106,10 +129,12 @@ async function browserChecks(source, viewportWidth, bootstrap, unavailable) {
     if (unavailable) {
       fixtureLocation.pathname = '/settings/billing';
       window.dispatchEvent(new Event('popstate'));
+      const button = panel().shadowRoot.querySelector('button');
+      check(calls.length === 0 && !button.disabled, 'entering settings waits for a manual refresh');
+      button.click();
       await until(() => panel()?.shadowRoot.querySelector('.updated').textContent.includes('读取失败'));
       check(calls.length === 0 && nativeCalls.length === 0 && imports.length === 0,
         'an unknown frontend shows a failure without constructing a fallback HTTP request');
-      const button = panel().shadowRoot.querySelector('button');
       check(!button.disabled && usage() === '— / —', 'an unavailable native API leaves a visible retry control');
       button.click();
       await until(() => !button.disabled);
@@ -124,23 +149,40 @@ async function browserChecks(source, viewportWidth, bootstrap, unavailable) {
       next = new Promise(resolve => { finishInitial = resolve; });
       fixtureLocation.pathname = '/chat';
       window.dispatchEvent(new Event('popstate'));
-      check(usage() === '— / —' && panel().shadowRoot.querySelector('.updated').textContent.includes('正在读取'),
-        'the panel is visible while waiting for its first response');
+      check(usage() === '— / —' && panel().shadowRoot.querySelector('.updated').textContent.includes('等待页面查询'),
+        'the panel is visible while waiting for the website summary response');
       const button = panel().shadowRoot.querySelector('button');
+      await until(() => replyTimers.length === 1);
+      check(calls.length === 0 && nativeCalls.length === 0 && !button.disabled,
+        'entering chat does not query quotas before sending the name');
+      check(!logs.some(line => line.includes('调用网页原生 billing.summary.query()')),
+        'startup logs do not claim a script-originated summary query');
+      check(replyTimers[0].milliseconds === 8000, 'the default name reply delay is eight seconds');
+      const early = page.fetch('/api/billing/summary');
+      check(logs.some(line => line.includes('[页面或其他脚本] summary 请求')),
+        'an early request outside this script is labelled separately');
+      replyTimers[0].callback();
+      await until(() => values.get('hark.onboarding.first-name.v1.user.conversation')?.sent);
+      check(sentNames.length === 1 && sentNames[0].message === 'Marie',
+        'sending the name still succeeds after its configured delay');
+      check(nativeCalls.length === 0 && calls.length === 1,
+        'sending the name reuses the website request without issuing an extra summary query');
       button.click();
-      await until(() => nativeCalls.length === 1);
-      check(button.disabled && calls.length === 1, 'refresh does not duplicate an in-flight request');
-      check(nativeCalls[0].receiver === api.billing.summary && nativeCalls[0].args.length === 0,
-        'entering chat calls the website native summary query with no custom arguments');
-      check(calls[0].args[1] === nativeRequests[0] && calls[0].args[1].headers === nativeRequests[0].headers
-        && calls[0].args[1].credentials === 'include' && calls[0].args[1].signal === nativeRequests[0].signal
-        && !('cache' in calls[0].args[1]), 'native headers, credentials, signal and cache policy reach fetch unchanged');
+      check(button.disabled && calls.length === 1, 'manual refresh does not duplicate an in-flight request');
       check(mainCalls.length === 1, 'quota and chat share one main-module inspection');
       finishInitial(new Response(JSON.stringify(summary())));
-      await next; await until(() => usage() === '0 / 8,000,000');
-      check(usage() === '0 / 8,000,000', 'chat displays exact quotas without visiting billing settings');
+      await early; await settle();
+      await until(() => usage() === '0 / 8,000,000');
+      check(usage() === '0 / 8,000,000'
+        && panel().shadowRoot.querySelector('.updated').textContent.includes('页面或其他脚本'),
+        'the panel displays the website own quota response and identifies its source');
+      check(nativeCalls.length === 0 && calls.length === 1,
+        'a successful website response does not trigger a supplementary query');
     } else {
       check(calls.length === 1 && usage() === '0 / 8,000,000', 'an early response is displayed without an extra bootstrap request');
+      check(panel().shadowRoot.querySelector('.updated').textContent.includes('页面或其他脚本')
+        && logs.some(line => line.includes('外部请求发起栈')),
+        'the panel and console identify an early externally-triggered query');
     }
 
     const config = { headers: { 'X-Fixture': 'unchanged' }, credentials: 'include' };
@@ -227,6 +269,8 @@ async function browserChecks(source, viewportWidth, bootstrap, unavailable) {
     await until(() => !panel().shadowRoot.querySelector('button').disabled);
     check(usage() === '300 / 8,000,000' && panel().shadowRoot.querySelector('.updated').textContent.includes('更新于'),
       'an older native query failure cannot replace the status or data of a newer website response');
+    check(panel().shadowRoot.querySelector('.updated').textContent.includes('页面或其他脚本'),
+      'a page request during a pending native query keeps its correct source label');
     await receive('/api/billing/summary', summary({ dailyLimit: null, dailyResetsAt: null, poolResetsAt: 'invalid' }));
     check(usage() === '0 / —' && field('daily', '.reset') === '刷新：—' && field('pool', '.reset') === '刷新：—',
       'missing limits or invalid reset dates are shown without invented values');
@@ -244,8 +288,14 @@ async function browserChecks(source, viewportWidth, bootstrap, unavailable) {
     panel().shadowRoot.querySelector('button').click();
     await next; await until(() => usage() === '123,456 / 8,000,000');
     check(calls.length === beforeRefresh + 1 && usage() === '123,456 / 8,000,000', 'manual refresh replaces failed data with exact latest values');
+    check(panel().shadowRoot.querySelector('.updated').textContent.includes('手动刷新')
+      && logs.some(line => line.includes('[手动刷新] summary 请求')), 'manual queries are labelled in the panel and console');
     check(nativeCalls.length === beforeNative + 2 && nativeCalls.at(-1).args.length === 0
       && calls.at(-1).args[1] === nativeRequests.at(-1), 'manual refresh also uses the native query and its original request options');
+    check(nativeCalls.at(-1).receiver === api.billing.summary
+      && calls.at(-1).args[1].credentials === 'include' && calls.at(-1).args[1].headers instanceof Headers
+      && calls.at(-1).args[1].signal === nativeRequests.at(-1).signal && !('cache' in calls.at(-1).args[1]),
+      'manual refresh preserves native headers, login credentials, timeout and cache policy');
     window.dispatchEvent(new Event('popstate'));
     check(calls.length === beforeRefresh + 1, 'route events do not repeatedly bootstrap the quota request');
     await receive('/api/billing/summary', summary({ dailyUsed: 123456, poolUsed: 234567 }));
