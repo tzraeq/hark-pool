@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Hark 跨域记录存储
+// @name         Hark OMM -> 注册
 // @namespace    https://hark.com/
-// @version      1.6.1
-// @description  跨域同步邮箱和生日记录，Hark 首次问名3秒后按生日脚本的规则自动回复 FirstName。
+// @version      1.7.2
+// @description  跨域同步邮箱和生日记录，可配置首次问名回复延迟，在 Hark 右下角实时显示 Token 额度。
 // @match        https://hark.com/*
 // @match        https://mail.agent.xubi.org/*
 // @run-at       document-start
@@ -11,6 +11,7 @@
 // @grant        GM_addValueChangeListener
 // @grant        GM_setClipboard
 // @grant        GM_getResourceText
+// @grant        unsafeWindow
 // @resource     harkMaleFirstNames https://cdn.jsdelivr.net/npm/@stdlib/datasets-male-first-names-en@0.2.3/data/names.json
 // @resource     harkFemaleFirstNames https://cdn.jsdelivr.net/npm/@stdlib/datasets-female-first-names-en@0.2.3/data/names.json
 // @sandbox      raw
@@ -19,6 +20,8 @@
 
 (() => {
   'use strict';
+
+  const FIRST_NAME_REPLY_DELAY_SECONDS = 3; // 自动回复姓名前等待的秒数，可手动修改。
 
   // 两个域名都运行本脚本，因此访问的是本脚本自己的同一份 GM 存储。
   const HISTORY_KEY = 'hark.birthdays.copy-history.v1';
@@ -29,7 +32,9 @@
       initPageCollector();
       initEmailAutofill();
     } else if (window.top === window.self) {
-      initChatNameReply();
+      const loadModule = createPageModuleLoader();
+      initTokenSummary(loadModule);
+      initChatNameReply(loadModule);
     }
     return;
   }
@@ -41,20 +46,214 @@
     initHistoryPanel();
   }
 
-  function initChatNameReply() {
-    const REPLY_KEY = 'hark.onboarding.first-name.v1.';
-    const log = (...args) => console.log('[Hark姓名]', ...args);
-    const onChat = () => /^\/chat\/?$/.test(location.pathname);
-    let entry;
-    let resources;
-    let run;
-    let firstNames;
-    const attempted = new Set();
+  function createPageModuleLoader() {
+    let main;
 
     function isUiAsset(url) {
       return (url.origin === location.origin || url.origin === 'https://assets.hark.com')
         && /^\/assets\/[^/]+\.js$/.test(url.pathname);
     }
+
+    async function readMain() {
+      const entry = await new Promise((resolve) => {
+        const findEntry = (entries) => {
+          for (const item of entries) {
+            const url = new URL(item.name);
+            if (!isUiAsset(url) || !/^\/assets\/main-[\w-]+\.js$/.test(url.pathname)) continue;
+            resources.disconnect();
+            resolve(url);
+            return;
+          }
+        };
+        const resources = new PerformanceObserver((list) => findEntry(list.getEntries()));
+        resources.observe({ type: 'resource', buffered: true });
+        findEntry(performance.getEntriesByType('resource'));
+      });
+      const response = await fetch(entry.href, {
+        credentials: 'omit', cache: 'force-cache', redirect: 'error',
+      });
+      if (!response.ok) throw new Error('无法读取 Hark 主程序。');
+      const source = await response.text();
+      const bindings = new Map();
+      for (const match of source.matchAll(/\bimport\s*\{([^{}]*)\}\s*from\s*["']([^"']+)["']/g)) {
+        for (const part of match[1].split(',')) {
+          const [name, alias = name] = part.trim().split(/\s+as\s+/);
+          bindings.set(alias, { file: match[2], name });
+        }
+      }
+      return { entry, source, bindings };
+    }
+
+    return async (pattern) => {
+      if (!main) main = readMain().catch((error) => { main = null; throw error; });
+      const { entry, source, bindings } = await main;
+      const binding = bindings.get(source.match(pattern)?.[1]);
+      if (!binding) throw new Error('未识别此版本的网页接口。');
+      const url = new URL(binding.file, entry);
+      if (!isUiAsset(url)) throw new Error('网页模块地址不匹配。');
+      const module = await import(url.href);
+      return module[binding.name];
+    };
+  }
+
+  function initTokenSummary(loadModule) {
+    const page = typeof unsafeWindow === 'undefined' ? window : unsafeWindow;
+    if (page.__harkTokenSummaryWatcher) return;
+    page.__harkTokenSummaryWatcher = true;
+    const originalFetch = page.fetch;
+    const onAppPage = () => /^\/(?:chat|settings|projects?)(?:\/|$)/.test(location.pathname);
+    const numberFormat = new Intl.NumberFormat('en-US');
+    const dateFormat = new Intl.DateTimeFormat('zh-CN', {
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false, timeZoneName: 'short',
+    });
+    let requested = 0;
+    let received = 0;
+    let tokens;
+    let updatedAt;
+    let panel;
+    let loading = false;
+    let loadAttempted = false;
+    let status = '正在读取额度…';
+
+    function render() {
+      try { renderPanel(); } catch (error) { console.warn('[Hark额度] 浮窗显示失败：', error.message); }
+    }
+
+    function renderPanel() {
+      if (!document.body || !onAppPage()) return;
+      if (!panel) {
+        panel = document.createElement('aside');
+        panel.id = 'hark-token-summary';
+        panel.style.cssText = 'position:fixed!important;right:16px!important;bottom:16px!important;'
+          + 'width:min(320px,calc(100vw - 32px))!important;max-height:calc(100vh - 32px)!important;'
+          + 'overflow:auto!important;z-index:2147483646!important;';
+        const shadow = panel.attachShadow({ mode: 'open' });
+        const style = new CSSStyleSheet();
+        style.replaceSync('*{box-sizing:border-box;}'
+          + '.panel{padding:12px 14px;border:1px solid #d7dfe7;border-radius:12px;'
+          + 'background:#fff;color:#17212b;box-shadow:0 8px 28px #17212b26;'
+          + 'font:13px/1.6 "Microsoft YaHei UI","Segoe UI",sans-serif;user-select:text;}'
+          + 'header{display:flex;align-items:center;justify-content:space-between;gap:12px;font-weight:650;}'
+          + '.hint,.reset,.updated{font-size:11px;color:#66727d;font-weight:400;overflow-wrap:anywhere;}'
+          + '.meter{padding:9px 0;border-bottom:1px solid #edf1f4;}'
+          + '.row{display:flex;align-items:baseline;justify-content:space-between;gap:12px;}'
+          + '.value{font-weight:650;font-variant-numeric:tabular-nums;}'
+          + '.updated{padding-top:6px;}'
+          + 'button{border:1px solid #d7dfe7;border-radius:5px;background:#fff;color:#17212b;'
+          + 'padding:2px 7px;font:inherit;font-size:11px;cursor:pointer;}'
+          + 'button:disabled{opacity:.5;cursor:default;}');
+        const group = document.createElement('section');
+        group.className = 'panel';
+        group.setAttribute('aria-label', 'Hark Token 额度');
+        group.setAttribute('aria-live', 'polite');
+        group.innerHTML = '<header>Hark Tokens<span class="hint">已用 / 上限</span></header>'
+          + '<div class="meter" data-meter="daily"><div class="row">每日<span class="value"></span></div>'
+          + '<div class="reset"></div></div>'
+          + '<div class="meter" data-meter="pool"><div class="row">总池<span class="value"></span></div>'
+          + '<div class="reset"></div></div><div class="updated"></div>';
+        const refresh = document.createElement('button');
+        refresh.type = 'button';
+        refresh.textContent = '刷新';
+        refresh.setAttribute('aria-label', '刷新额度');
+        refresh.addEventListener('click', load);
+        group.querySelector('header').append(refresh);
+        shadow.adoptedStyleSheets = [style];
+        shadow.append(group);
+        document.body.append(panel);
+      }
+      const amount = (value) => Number.isFinite(value) && value >= 0 ? numberFormat.format(value) : '—';
+      for (const prefix of ['daily', 'pool']) {
+        const meter = panel.shadowRoot.querySelector(`[data-meter="${prefix}"]`);
+        const reset = tokens?.[`${prefix}ResetsAt`];
+        const date = typeof reset === 'string' ? new Date(reset) : null;
+        meter.querySelector('.value').textContent = `${amount(tokens?.[`${prefix}Used`])} / ${amount(tokens?.[`${prefix}Limit`])}`;
+        meter.querySelector('.reset').textContent = '刷新：'
+          + (date && Number.isFinite(date.getTime()) ? dateFormat.format(date) : '—');
+      }
+      panel.shadowRoot.querySelector('.updated').textContent = status;
+      panel.shadowRoot.querySelector('button').disabled = loading || requested > received;
+    }
+
+    page.fetch = function (...args) {
+      const request = originalFetch.apply(this, args);
+      let url;
+      try { url = new URL(args[0]?.url ?? args[0], location.origin); } catch { return request; }
+      if (url.origin !== location.origin || url.pathname !== '/api/billing/summary') return request;
+      const version = ++requested;
+      status = '正在读取额度…';
+      render();
+      // 只读响应副本，原请求的 Promise、响应正文和错误仍交给 Hark 自己处理。
+      request.then(async (response) => {
+        if (!response.ok) {
+          if (version >= received && (response.status === 401 || response.status === 403)) {
+            tokens = undefined;
+            updatedAt = undefined;
+          }
+          throw new Error(`HTTP ${response.status}`);
+        }
+        const value = (await response.clone().json())?.meters?.harkTokens;
+        if (version < received) return;
+        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('额度响应格式不匹配');
+        received = version;
+        tokens = value;
+        updatedAt = new Date();
+        status = `更新于 ${dateFormat.format(updatedAt)}`;
+        render();
+      }).catch((error) => {
+        if (version < received) return;
+        received = version;
+        status = '额度读取失败，请点击刷新重试';
+        console.warn('[Hark额度]', error.message);
+        render();
+      });
+      return request;
+    };
+
+    async function load() {
+      if (loading || requested > received) return;
+      loading = true;
+      loadAttempted = true;
+      status = '正在读取额度…';
+      render();
+      const version = requested;
+      try {
+        const api = await loadModule(/([$\w]+)\.billing\./);
+        if (typeof api?.billing?.summary?.query !== 'function') throw new Error('Hark 额度接口已变化。');
+        if (!onAppPage() || requested !== version) return;
+        // 调用网页自身的查询函数，URL、请求头、凭据和超时均由 Hark 生成。
+        await api.billing.summary.query();
+      } catch (error) {
+        // 已发出的请求由上面的响应监听按顺序处理，避免旧错误覆盖新结果。
+        if (requested === version) {
+          status = '额度读取失败，请点击刷新重试';
+          console.warn('[Hark额度]', error.message);
+        }
+      } finally {
+        loading = false;
+        render();
+      }
+    }
+
+    function start() {
+      if (!document.body || !onAppPage()) return;
+      render();
+      if (!requested && !loadAttempted) void load();
+    }
+
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start, { once: true });
+    else start();
+    window.navigation?.addEventListener('currententrychange', start);
+    window.addEventListener('popstate', start);
+  }
+
+  function initChatNameReply(loadModule) {
+    const REPLY_KEY = 'hark.onboarding.first-name.v1.';
+    const log = (...args) => console.log('[Hark姓名]', ...args);
+    const onChat = () => /^\/chat\/?$/.test(location.pathname);
+    let run;
+    let firstNames;
+    const attempted = new Set();
 
     function nameFromEmail(email) {
       // 与生日脚本的“复制名”相同：去掉尾部数字，优先匹配最长的英文名。
@@ -99,8 +298,8 @@
       if (attempted.has(attemptKey)) return;
       current.busy = true;
       try {
-        // 首次问名后等待3秒，让开场消息先显示完毕。
-        await new Promise((resolve) => setTimeout(resolve, 3000));
+        // 首次问名后按顶部配置等待，让开场消息先显示完毕。
+        await new Promise((resolve) => setTimeout(resolve, FIRST_NAME_REPLY_DELAY_SECONDS * 1000));
         if (run !== current) return;
         // 使用 Hark 的实际登录账号，避免 mail 勾选其他账号后串用姓名。
         const { data, error } = await auth.getSession();
@@ -142,32 +341,13 @@
 
     async function connect(current) {
       try {
-        // 沿用聊天事件脚本的方式，从本页主程序识别实际模块，不固定构建文件名。
-        const response = await fetch(entry.href, {
-          credentials: 'omit', cache: 'force-cache', redirect: 'error', signal: current.controller.signal,
-        });
-        if (!response.ok) throw new Error('无法读取 Hark 主程序。');
-        const source = await response.text();
-        const bindings = new Map();
-        for (const match of source.matchAll(/\bimport\s*\{([^{}]*)\}\s*from\s*["']([^"']+)["']/g)) {
-          for (const part of match[1].split(',')) {
-            const [name, alias = name] = part.trim().split(/\s+as\s+/);
-            bindings.set(alias, { file: match[2], name });
-          }
-        }
+        // 从本页主程序识别实际模块，不固定构建文件名；与额度浮窗共用解析结果。
         const patterns = [
           /([$\w]+)\s*\.\s*getState\s*\(\s*\)\s*\.\s*projection\s*\.\s*activeActivity\b/,
           /([$\w]+)\.messages\.sendMessage\.mutate\b/,
           /([$\w]+)\.getSession\(/,
         ];
-        const [store, api, auth] = await Promise.all(patterns.map(async (pattern) => {
-          const binding = bindings.get(source.match(pattern)?.[1]);
-          if (!binding) throw new Error('未识别此版本的聊天接口。');
-          const url = new URL(binding.file, entry);
-          if (!isUiAsset(url)) throw new Error('聊天模块地址不匹配。');
-          const module = await import(url.href);
-          return module[binding.name];
-        }));
+        const [store, api, auth] = await Promise.all(patterns.map(loadModule));
         if (typeof store?.subscribe !== 'function' || typeof store.getState !== 'function'
           || typeof api?.messages?.sendMessage?.mutate !== 'function' || typeof auth?.getSession !== 'function') {
           throw new Error('Hark 聊天接口已变化。');
@@ -188,48 +368,23 @@
     function leave() {
       const current = run;
       run = null;
-      current?.controller.abort();
       current?.off?.();
     }
 
     function syncRoute() {
       if (!onChat()) { leave(); return; }
-      if (!run && entry) {
-        run = { controller: new AbortController(), busy: false };
+      if (!run) {
+        run = { busy: false };
         void connect(run);
       }
       run?.check?.();
     }
 
-    function findEntry(entries) {
-      for (const item of entries) {
-        const url = new URL(item.name);
-        if (!isUiAsset(url) || !/^\/assets\/main-[\w-]+\.js$/.test(url.pathname)) continue;
-        entry = url;
-        resources?.disconnect();
-        syncRoute();
-        return;
-      }
-    }
-
-    function start() {
-      if (!entry && !resources) {
-        resources = new PerformanceObserver((list) => findEntry(list.getEntries()));
-        resources.observe({ type: 'resource', buffered: true });
-        findEntry(performance.getEntriesByType('resource'));
-      }
-      syncRoute();
-    }
-
     window.navigation?.addEventListener('currententrychange', syncRoute);
     window.addEventListener('popstate', syncRoute);
-    window.addEventListener('pageshow', start);
-    window.addEventListener('pagehide', () => {
-      resources?.disconnect();
-      resources = null;
-      leave();
-    });
-    start();
+    window.addEventListener('pageshow', syncRoute);
+    window.addEventListener('pagehide', leave);
+    syncRoute();
   }
 
   function initPageCollector() {

@@ -42,6 +42,11 @@ function fixture(options = {}) {
   const window = new EventTarget();
   window.top = window.self = window;
   window.navigation = new EventTarget();
+  window.fetch = async (url, config) => {
+    assert.equal(url, 'https://hark.com/assets/main-fixture.js');
+    assert.equal(config.credentials, 'omit');
+    return { ok: true, text: async () => options.main ?? main };
+  };
   const modules = {
     'chat.js': { s: store },
     'api.js': { t: { messages: { sendMessage: { mutate: async request => {
@@ -60,17 +65,17 @@ function fixture(options = {}) {
     document: { querySelector: () => draft },
     performance: { getEntriesByType: () => [{ name: 'https://hark.com/assets/main-fixture.js' }] },
     PerformanceObserver: class { observe() {} disconnect() {} },
-    fetch: async (url, config) => {
-      assert.equal(url, 'https://hark.com/assets/main-fixture.js');
-      assert.equal(config.credentials, 'omit');
-      return { ok: true, text: async () => options.main ?? main };
-    },
+    fetch: (...args) => window.fetch(...args),
     GM_getValue: (key, fallback) => values.has(key) ? values.get(key) : fallback,
     GM_setValue: (key, value) => values.set(key, value),
     GM_getResourceText: name => options.resource ?? JSON.stringify(name === 'harkMaleFirstNames'
       ? ['Ann', 'Annabelle', 'John'] : ['Marie', 'Annabelle']),
   });
-  new vm.Script(source, {
+  const script = options.delaySeconds === undefined ? source : source.replace(
+    /const FIRST_NAME_REPLY_DELAY_SECONDS = [\d.]+;/,
+    `const FIRST_NAME_REPLY_DELAY_SECONDS = ${options.delaySeconds};`,
+  );
+  new vm.Script(script, {
     importModuleDynamically: async specifier => {
       const exports = modules[new URL(specifier).pathname.split('/').pop()];
       assert.ok(exports, `unexpected module: ${specifier}`);
@@ -91,6 +96,19 @@ function fixture(options = {}) {
     page(type) { window.dispatchEvent(new Event(type)); },
   };
 }
+
+test('the editable delay is expressed in seconds and accepts fractional or zero values', async () => {
+  for (const seconds of [1.5, 0]) {
+    let milliseconds;
+    const h = fixture({ delaySeconds: seconds, setTimeout: (callback, ms) => {
+      milliseconds = ms;
+      return setTimeout(callback, 0);
+    } });
+    await h.sent();
+    assert.equal(milliseconds, seconds * 1000);
+    assert.equal(h.calls.length, 1);
+  }
+});
 
 test('waits three seconds before sending, without duplicating or resetting the timer on events', async () => {
   let sentAt;
